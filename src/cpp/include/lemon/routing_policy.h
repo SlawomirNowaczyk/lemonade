@@ -1,8 +1,11 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -10,6 +13,9 @@
 namespace lemon {
 
 using json = nlohmann::json;
+
+// Maps a regex pattern string to its precompiled std::regex.
+using CompiledRegexMap = std::map<std::string, std::regex>;
 
 struct RoutingCandidate {
     std::string model;
@@ -38,6 +44,12 @@ struct RoutingPolicy {
     std::string default_model;
     int recommended_max_loaded_models = 1;
     json rules = json::array();
+
+    // Precompiled regexes for heuristic match rules, keyed by their pattern
+    // string. Built once when routers.json loads and shared across policy
+    // copies via shared_ptr, so request-time matching never recompiles a regex.
+    // Empty (but non-null after parsing) for routers without regex rules.
+    std::shared_ptr<const CompiledRegexMap> compiled_regexes = std::make_shared<CompiledRegexMap>();
 
     // Agentic router settings. Ignored by heuristic routers.
     std::string router_model;

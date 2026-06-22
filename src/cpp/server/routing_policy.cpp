@@ -80,9 +80,8 @@ bool json_contains_image_part(const json& value) {
 
 bool keywords_any_match(const json& matcher, const std::string& text_lower) {
     if (!matcher.contains("keywords_any")) return true;
-    if (!matcher["keywords_any"].is_array()) return false;
     for (const auto& keyword : matcher["keywords_any"]) {
-        if (keyword.is_string() && text_lower.find(to_lower(keyword.get<std::string>())) != std::string::npos) {
+        if (text_lower.find(to_lower(keyword.get<std::string>())) != std::string::npos) {
             return true;
         }
     }
@@ -91,9 +90,7 @@ bool keywords_any_match(const json& matcher, const std::string& text_lower) {
 
 bool keywords_all_match(const json& matcher, const std::string& text_lower) {
     if (!matcher.contains("keywords_all")) return true;
-    if (!matcher["keywords_all"].is_array()) return false;
     for (const auto& keyword : matcher["keywords_all"]) {
-        if (!keyword.is_string()) return false;
         if (text_lower.find(to_lower(keyword.get<std::string>())) == std::string::npos) {
             return false;
         }
@@ -101,65 +98,149 @@ bool keywords_all_match(const json& matcher, const std::string& text_lower) {
     return true;
 }
 
-bool regex_matcher(const json& matcher, const std::string& text) {
+bool regex_matcher(const json& matcher, const std::string& text,
+                   const CompiledRegexMap& regexes) {
     if (!matcher.contains("regex")) return true;
-    if (!matcher["regex"].is_string()) return false;
-    try {
-        std::regex re(matcher["regex"].get<std::string>(),
-                      std::regex::ECMAScript | std::regex::icase);
-        return std::regex_search(text, re);
-    } catch (const std::regex_error& e) {
-        LOG(WARNING, "Routing") << "Invalid router regex: " << e.what() << std::endl;
+    const std::string& pattern = matcher["regex"].get_ref<const std::string&>();
+    auto it = regexes.find(pattern);
+    if (it == regexes.end()) {
+        // Every rule regex is compiled when routers.json loads, so a miss here
+        // means the matcher was not seen during parsing. Fail closed.
+        LOG(WARNING, "Routing") << "Router regex was not precompiled: " << pattern << std::endl;
         return false;
+    }
+    return std::regex_search(text, it->second);
+}
+
+// Validate a single match condition against the allowed schema and compile any
+// regex it contains. Runs once when routers.json loads, so every type error and
+// invalid pattern is reported at parse time instead of silently failing to match
+// on each request.
+//
+// A condition is either a single combinator (any/all/not) or a set of leaf
+// predicates that are ANDed together. Mixing a combinator with any other field
+// is rejected because request-time evaluation gives combinators precedence and
+// would silently ignore the extras.
+void validate_match_condition(const json& matcher, const std::string& router_id,
+                              CompiledRegexMap& regexes) {
+    const std::string ctx = "Router '" + router_id + "' match condition";
+    if (!matcher.is_object()) {
+        throw std::runtime_error(ctx + " must be an object");
+    }
+
+    const bool has_combinator = matcher.contains("any") ||
+                                matcher.contains("all") ||
+                                matcher.contains("not");
+    if (has_combinator && matcher.size() != 1) {
+        throw std::runtime_error(ctx + " cannot combine 'any'/'all'/'not' with other fields");
+    }
+
+    for (const auto& [key, value] : matcher.items()) {
+        if (key == "any" || key == "all") {
+            if (!value.is_array()) {
+                throw std::runtime_error(ctx + " '" + key + "' must be an array of conditions");
+            }
+            for (const auto& nested : value) {
+                validate_match_condition(nested, router_id, regexes);
+            }
+        } else if (key == "not") {
+            validate_match_condition(value, router_id, regexes);
+        } else if (key == "keywords_any" || key == "keywords_all") {
+            if (!value.is_array()) {
+                throw std::runtime_error(ctx + " '" + key + "' must be an array of strings");
+            }
+            for (const auto& keyword : value) {
+                if (!keyword.is_string()) {
+                    throw std::runtime_error(ctx + " '" + key + "' must contain only strings");
+                }
+            }
+        } else if (key == "regex") {
+            if (!value.is_string()) {
+                throw std::runtime_error(ctx + " 'regex' must be a string");
+            }
+            const std::string pattern = value.get<std::string>();
+            if (regexes.find(pattern) == regexes.end()) {
+                try {
+                    regexes.emplace(pattern,
+                                    std::regex(pattern, std::regex::ECMAScript | std::regex::icase));
+                } catch (const std::regex_error& e) {
+                    throw std::runtime_error(ctx + " has invalid regex '" + pattern + "': " + e.what());
+                }
+            }
+        } else if (key == "min_chars" || key == "max_chars") {
+            if (!value.is_number_unsigned() &&
+                !(value.is_number_integer() && value.get<long long>() >= 0)) {
+                throw std::runtime_error(ctx + " '" + key + "' must be a non-negative integer");
+            }
+        } else if (key == "has_tools" || key == "has_images") {
+            if (!value.is_boolean()) {
+                throw std::runtime_error(ctx + " '" + key + "' must be a boolean");
+            }
+        } else {
+            throw std::runtime_error(ctx + " has unknown field: " + key);
+        }
     }
 }
 
-bool match_condition(const json& matcher, const std::string& text, const json& request) {
-    if (!matcher.is_object()) {
-        return false;
+// Validate every rule's match condition and collect the regexes compiled along
+// the way, keyed by pattern. Returned non-null even when no rule uses a regex.
+std::shared_ptr<const CompiledRegexMap>
+validate_rules(const json& rules, const std::string& router_id) {
+    auto compiled = std::make_shared<CompiledRegexMap>();
+    if (!rules.is_array()) {
+        return compiled;
     }
+    for (const auto& rule : rules) {
+        if (!rule.is_object()) {
+            throw std::runtime_error("Router '" + router_id + "' rules must be objects");
+        }
+        if (rule.contains("match")) {
+            validate_match_condition(rule["match"], router_id, *compiled);
+        }
+    }
+    return compiled;
+}
 
+// Evaluate a match condition against a request. The condition was validated
+// against the schema when routers.json loaded (see validate_match_condition),
+// so field types are trusted here and only the matching logic remains.
+bool match_condition(const json& matcher, const std::string& text, const json& request,
+                     const CompiledRegexMap& regexes) {
     if (matcher.contains("any")) {
-        if (!matcher["any"].is_array()) return false;
         for (const auto& item : matcher["any"]) {
-            if (match_condition(item, text, request)) return true;
+            if (match_condition(item, text, request, regexes)) return true;
         }
         return false;
     }
 
     if (matcher.contains("all")) {
-        if (!matcher["all"].is_array()) return false;
         for (const auto& item : matcher["all"]) {
-            if (!match_condition(item, text, request)) return false;
+            if (!match_condition(item, text, request, regexes)) return false;
         }
         return true;
     }
 
     if (matcher.contains("not")) {
-        return !match_condition(matcher["not"], text, request);
+        return !match_condition(matcher["not"], text, request, regexes);
     }
 
     const std::string text_lower = to_lower(text);
 
     if (!keywords_any_match(matcher, text_lower)) return false;
     if (!keywords_all_match(matcher, text_lower)) return false;
-    if (!regex_matcher(matcher, text)) return false;
+    if (!regex_matcher(matcher, text, regexes)) return false;
 
-    if (matcher.contains("min_chars")) {
-        if (!matcher["min_chars"].is_number_unsigned() && !matcher["min_chars"].is_number_integer()) return false;
-        if (text.size() < matcher["min_chars"].get<size_t>()) return false;
+    if (matcher.contains("min_chars") && text.size() < matcher["min_chars"].get<size_t>()) {
+        return false;
     }
-    if (matcher.contains("max_chars")) {
-        if (!matcher["max_chars"].is_number_unsigned() && !matcher["max_chars"].is_number_integer()) return false;
-        if (text.size() > matcher["max_chars"].get<size_t>()) return false;
+    if (matcher.contains("max_chars") && text.size() > matcher["max_chars"].get<size_t>()) {
+        return false;
     }
     if (matcher.contains("has_tools")) {
-        if (!matcher["has_tools"].is_boolean()) return false;
         const bool has_tools = request.contains("tools") && request["tools"].is_array() && !request["tools"].empty();
         if (has_tools != matcher["has_tools"].get<bool>()) return false;
     }
     if (matcher.contains("has_images")) {
-        if (!matcher["has_images"].is_boolean()) return false;
         if (routing_request_has_images(request) != matcher["has_images"].get<bool>()) return false;
     }
 
@@ -373,6 +454,12 @@ RoutingPolicy RoutingPolicyEngine::parse_policy(const json& item) {
         policy.rules = item["rules"];
     }
 
+    // Validate every rule's match condition against the allowed schema and
+    // compile its regexes once, up front. Any type error, unknown field, or
+    // invalid pattern throws here and rejects the whole routers.json load
+    // instead of silently failing to match on each request.
+    policy.compiled_regexes = validate_rules(policy.rules, policy.id);
+
     if (policy.type == "agentic") {
         policy.router_model = item.value("router_model", "");
         policy.system_prompt = item.value("system_prompt", "");
@@ -411,6 +498,7 @@ RoutingDecision RoutingPolicyEngine::route_heuristic(const RoutingPolicy& policy
     }
 
     const std::string text = routing_request_text(endpoint, request);
+    const CompiledRegexMap& regexes = *policy.compiled_regexes;
     for (const auto& rule : policy.rules) {
         if (!rule.is_object()) continue;
         const std::string route_to = rule.value("route_to", "");
@@ -421,7 +509,7 @@ RoutingDecision RoutingPolicyEngine::route_heuristic(const RoutingPolicy& policy
             continue;
         }
         const json matcher = rule.contains("match") ? rule["match"] : json::object();
-        if (match_condition(matcher, text, request)) {
+        if (match_condition(matcher, text, request, regexes)) {
             decision.selected_model = route_to;
             decision.rule_id = rule.value("id", "");
             decision.reason = decision.rule_id.empty()
