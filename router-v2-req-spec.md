@@ -29,6 +29,9 @@ design and understand — not delegated wholesale to a free-form LLM.
 that can be mixed freely with the existing deterministic conditions inside the same boolean 
 `match` expressions. This is a strict, backward-compatible superset of today's heuristic routing.
 
+**Notably**, this is not about building/training the models. The point is to develop the infrastructure
+so that users can plug in their models (for example, the Llama Guard model).
+
 ### 1.1 Illustrative goal
 
 > "Route to the privacy-safe local model **if** the request contains PII **or** is written in a
